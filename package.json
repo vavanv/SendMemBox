@@ -1,0 +1,14 @@
+{
+  "name": "sendmembox",
+  "version": "0.1.0",
+  "private": true,
+  "os": ["win32"],
+  "engines": { "node": ">=24.15.0 <25" },
+  "bin": { "sendmembox": "./sendmembox.cjs" },
+  "files": ["/sendmembox.cjs", "/desktop.ps1", "/guide.md"],
+  "scripts": {
+    "test": "node --disable-warning=ExperimentalWarning --test",
+    "build": "node scripts/build.cjs"
+  },
+  "devDependencies": { "postject": "1.0.0-alpha.6" }
+}

@@ -54,11 +54,17 @@ Run `& $mem launch codex` or `& $mem launch claude` to start a client with SendM
 
 ## Open the desktop window
 
-Run `& $mem ui` in PowerShell. If you installed the Yarn package, run `node $memCli ui`. The window opens the current project if it is enrolled. Use **Choose project** to select a different folder and **Enroll project** to create its memory if needed.
+Run `& $mem ui` in PowerShell. If you installed the Yarn package, run `node $memCli ui`. The window opens the current saved project if you launch from its root.
 
-Use **Dark theme** or **Light theme** in the top bar to switch the window's colors. SendMemBox remembers your choice across projects and restarts. The Windows title bar and system dialogs follow your Windows settings.
+- **Add new** opens a folder picker. Select the exact project root to enroll it and save its name and path. For an older enrollment missing from the list, use **Add new** and select its original folder to reconnect its existing memory.
+- **Choose project** opens the saved list from any working directory. Double-click a project or select it and choose **Open project**. The header shows the open project's name and path. The status bar confirms the project opened and shows its decision count.
+- **Remove from list** removes the selected entry after confirmation. The project folder, memory, and client grants are kept. Use **Add new** to restore the entry later.
 
-- **Decisions.** Browse recent notes, search by keyword, or choose **New decision**. Fill in the decision, reason, and author, then choose **Save decision** and confirm. Select a result to edit it. The editor checks that the revision is still current before saving.
+If the picker reports older project memories, select the exact original folder with **Add new** to link the saved decisions to the picker. A different folder has its own decision list.
+
+Select the moon or sun icon beside **Choose project** to switch to Dark or Light mode. SendMemBox remembers your choice across projects and restarts. The Windows title bar and system dialogs follow your Windows settings.
+
+- **Decisions.** Browse recent notes, search by keyword, or choose **New decision**. Fill in the decision, reason, and author, then choose **Save decision** and confirm. Select a result to edit it. The editor checks that the revision is still current before saving. Reference and Author are side by side and fit without scrolling at the normal window sizes.
 - **Conversations.** Search transcripts previously imported through the CLI. Filter by source client and speaker, then select a hit to read the matching turn and the next few turns.
 
 The window uses the same SQLite data as the CLI. A decision saved in the window is available to clients with a grant for that project. Use the CLI to import transcripts, grant or revoke client access, and manage backups.
