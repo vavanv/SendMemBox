@@ -12,10 +12,7 @@ const { createInterface } = require('node:readline');
 const { once } = require('node:events');
 const { test } = require('node:test');
 
-// Cover both client grants, revocation during a live connection, project isolation,
-// and restoring deleted notes only after confirmation. The timeout includes native
-// PowerShell ACL setup and dozens of CLI process launches on slower machines.
-test('Windows CLI and live MCP handoff, revocation, isolation and recovery', { timeout: 120000 }, async t => {
+function createFixture(t) {
   const fixture = fs.mkdtempSync(path.resolve('.sendmembox-test-'));
   t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
   const home = path.join(fixture, 'data');
@@ -28,11 +25,19 @@ test('Windows CLI and live MCP handoff, revocation, isolation and recovery', { t
   const prefix = process.env.SENDMEMBOX_TEST_EXE ? [] : [path.resolve('sendmembox.cjs')];
   // Invoke the public CLI in the requested project and supply confirmation via
   // stdin. Assert the expected exit code so blocked operations are also verified.
-  const run = (cwd, args, input = '', ok = true) => {
-    const child = spawnSync(exe, [...prefix, ...args], { cwd, env, input, encoding: 'utf8', timeout: 16000 });
-    assert.equal(child.status, ok ? 0 : 1, child.stderr || String(child.error));
+  const run = (cwd, args, input = '', ok = true, timeout = 16000) => {
+    const child = spawnSync(exe, [...prefix, ...args], { cwd, env, input, encoding: 'utf8', timeout });
+    const command = args.slice(0, args[0] === 'ui-data' ? 2 : 1).join(' ');
+    assert.ifError(child.error);
+    assert.equal(child.status, ok ? 0 : 1, command + ': ' + (child.stderr || 'unexpected exit status'));
     return child.stdout;
   };
+  return { fixture, home, alpha, beta, env, exe, prefix, run };
+}
+
+// The timeout includes native PowerShell ACL setup and dozens of CLI process launches.
+test('Windows CLI and live MCP handoff, revocation, isolation and recovery', { timeout: 120000 }, async t => {
+  const { fixture, home, alpha, beta, env, exe, prefix, run } = createFixture(t);
   run(alpha, ['enroll']);
   run(alpha, ['enroll']);
   const projectFile = path.join(home, fs.readdirSync(home).find(file => file.endsWith('.db')));
@@ -84,8 +89,10 @@ test('Windows CLI and live MCP handoff, revocation, isolation and recovery', { t
     try {
       assert.equal((await rpc('initialize', { protocolVersion: '2025-11-25' })).protocolVersion, '2025-11-25');
       child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
-      assert.deepEqual((await rpc('tools/list')).tools.map(tool => tool.name),
+      const { tools } = await rpc('tools/list');
+      assert.deepEqual(tools.map(tool => tool.name),
         ['search_memory', 'lookup_memory', 'search_history', 'read_history', 'project_showcase']);
+      assert.ok(tools.every(tool => tool.annotations.readOnlyHint === true));
       return { child, request, rpc };
     } catch (error) {
       child.kill();
@@ -125,14 +132,16 @@ test('Windows CLI and live MCP handoff, revocation, isolation and recovery', { t
   // and secret masking before any transcript data reaches SQLite.
   const codexLog = path.join(fixture, 'codex.jsonl');
   const claudeLog = path.join(fixture, 'claude.jsonl');
+  const codexTimestamp = '2026-01-02T14:03:05.000Z';
+  const claudeTimestamp = '2026-01-02T14:06:00.000Z';
   const writeLog = (file, records) => fs.writeFileSync(file, records.map(row => JSON.stringify(row)).join('\n') + '\n{');
   writeLog(codexLog, [
     { type: 'session_meta', payload: { cwd: alpha } },
-    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Discuss permafrost and the icefield project' }] } }
+    { type: 'response_item', timestamp: codexTimestamp, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Discuss permafrost and the icefield project' }] } }
   ]);
   writeLog(claudeLog, [
-    { type: 'assistant', cwd: alpha, message: { role: 'assistant', content: [{ type: 'text', text: 'Choose permafrost' }] } },
-    { type: 'user', cwd: alpha, message: { role: 'user', content: 'password=synthetic-sensitive-value' } }
+    { type: 'assistant', cwd: alpha, timestamp: '2026-01-02T09:06:00-05:00', message: { role: 'assistant', content: [{ type: 'text', text: 'Choose permafrost' }] } },
+    { type: 'user', cwd: alpha, timestamp: 'unknown', message: { role: 'user', content: 'password=synthetic-sensitive-value' } }
   ]);
   run(beta, ['import', 'codex', codexLog], 'yes\n', false);
   run(alpha, ['import', 'codex', codexLog], 'yes\n');
@@ -140,6 +149,28 @@ test('Windows CLI and live MCP handoff, revocation, isolation and recovery', { t
   run(alpha, ['import', 'claude', claudeLog], 'yes\n');
   const results = content(await codex.rpc('tools/call', { name: 'search_history', arguments: { query: 'permafrost' } }));
   assert.deepEqual(results.map(hit => hit.source).sort(), ['claude', 'codex']);
+  const browseHistory = (cwd, filters = {}) =>
+    JSON.parse(run(cwd, ['ui-data', 'browse-history'], JSON.stringify(filters)));
+  const allTurns = browseHistory(alpha);
+  assert.deepEqual(allTurns.items.map(turn => [turn.source, turn.role, turn.timestamp]).sort(),
+    [['claude', 'assistant', claudeTimestamp], ['claude', 'user', null], ['codex', 'user', codexTimestamp]]);
+  assert.equal(allTurns.next, null);
+  assert.deepEqual(browseHistory(alpha, { source: 'claude', speaker: 'user' }).items.map(turn => turn.excerpt),
+    ['[turn withheld by the content filter]']);
+  assert.deepEqual(browseHistory(alpha, { source: 'codex', speaker: 'assistant' }), { items: [], next: null });
+  assert.deepEqual(browseHistory(beta), { items: [], next: null });
+  // Finishing a torn record and appending a new turn leaves the approved prefix visible.
+  fs.appendFileSync(codexLog, '}\n' + JSON.stringify({
+    type: 'response_item',
+    payload: { type: 'message', role: 'assistant', content: 'New turn awaiting import' }
+  }) + '\n');
+  assert.deepEqual(browseHistory(alpha, { source: 'codex' }).items,
+    allTurns.items.filter(turn => turn.source === 'codex'));
+  assert.deepEqual(JSON.parse(run(alpha, ['search-history', 'awaiting'])), []);
+  assert.deepEqual(content(await codex.rpc('tools/call', {
+    name: 'search_memory', arguments: { query: 'permafrost' }
+  })), []);
+  assert.deepEqual(JSON.parse(run(alpha, ['ui-data', 'search'], JSON.stringify({ query: 'permafrost' }))), []);
   const filtered = JSON.parse(run(alpha, ['search-history', 'permafrost', '--source', 'codex', '--speaker', 'user']));
   assert.deepEqual(filtered.map(hit => hit.source), ['codex']);
   const session = results.find(hit => hit.source === 'claude').session;
@@ -158,6 +189,10 @@ test('Windows CLI and live MCP handoff, revocation, isolation and recovery', { t
   assert.equal(JSON.parse(run(alpha, ['showcase'])).focus[0].id, id);
   assert.equal(content(await codex.rpc('tools/call', { name: 'project_showcase' })).focus[0].id, id);
   assert.deepEqual(JSON.parse(run(beta, ['search-history', 'permafrost'])), []);
+  // Growth with changed imported content must still hide the old snapshot.
+  const changedLog = fs.readFileSync(claudeLog, 'utf8').replace('Choose permafrost', 'Replace the earlier imported reply');
+  fs.writeFileSync(claudeLog, changedLog);
+  assert.deepEqual(browseHistory(alpha, { source: 'claude' }), { items: [], next: null });
   fs.unlinkSync(claudeLog);
   assert.deepEqual(content(await codex.rpc('tools/call', { name: 'read_history', arguments: { session, from: 0 } })), []);
   assert.equal(JSON.parse(run(alpha, ['bookmarks']))[0].available, false);
@@ -166,12 +201,19 @@ test('Windows CLI and live MCP handoff, revocation, isolation and recovery', { t
   // A deleted source can have more high-ranking matches than the result limit.
   // Its stale matches must not displace a lower-ranked result from a live source.
   const staleLog = path.join(fixture, 'stale.jsonl');
-  writeLog(staleLog, Array.from({ length: 9 }, () => ({
+  writeLog(staleLog, Array.from({ length: 53 }, () => ({
     type: 'user', cwd: alpha, message: { role: 'user', content: 'icefield icefield icefield' }
   })));
   run(alpha, ['import', 'claude', staleLog], 'yes\n');
   assert.equal(JSON.parse(run(alpha, ['search-history', 'icefield']))[0].source, 'claude');
+  const firstPage = browseHistory(alpha, { source: 'claude' });
+  assert.deepEqual(firstPage.items.map(turn => turn.ordinal), Array.from({ length: 50 }, (_, index) => index));
+  assert.deepEqual(firstPage.next, { session: firstPage.items[0].session, ordinal: 49 });
+  const secondPage = browseHistory(alpha, { source: 'claude', after: firstPage.next });
+  assert.deepEqual(secondPage.items.map(turn => turn.ordinal), [50, 51, 52]);
+  assert.equal(secondPage.next, null);
   fs.unlinkSync(staleLog);
+  assert.deepEqual(browseHistory(alpha).items.map(turn => turn.source), ['codex']);
   const live = JSON.parse(run(alpha, ['search-history', 'icefield']));
   assert.deepEqual(live.map(hit => hit.source), ['codex']);
   assert.equal(JSON.parse(run(alpha, ['search-history', 'icefield', '--session', live[0].session.toUpperCase()])).length, 1);
@@ -242,6 +284,7 @@ test('Windows CLI and live MCP handoff, revocation, isolation and recovery', { t
   const historyQuery = JSON.stringify({ query: 'permafrost', source: 'codex', speaker: 'user' });
   const desktopHistory = JSON.parse(run(alpha, ['ui-data', 'search-history'], historyQuery));
   assert.equal(desktopHistory.length, 1);
+  assert.equal(desktopHistory[0].timestamp, codexTimestamp);
   const turnRequest = JSON.stringify({ session: desktopHistory[0].session, from: desktopHistory[0].ordinal });
   assert.match(JSON.parse(run(alpha, ['ui-data', 'read-history'], turnRequest))[0].text, /permafrost/);
   assert.deepEqual(JSON.parse(run(beta, ['ui-data', 'search-history'], historyQuery)), []);
@@ -283,10 +326,58 @@ test('Windows CLI and live MCP handoff, revocation, isolation and recovery', { t
   // The window must honor a saved theme and its smoke check must leave that preference intact.
   const desktopTheme = path.join(home, 'desktop-theme.txt');
   fs.writeFileSync(desktopTheme, 'Dark', { flag: 'wx' });
-  const desktopCheck = run(alpha, ['ui', '--check']);
+  const desktopCheck = run(alpha, ['ui', '--check'], '', true, 30000);
   assert.match(desktopCheck, /Color themes verified\. Initial theme: Dark\./);
   assert.match(desktopCheck, /Saved project chooser verified\./);
   assert.match(desktopCheck, /Compact desktop layout verified\./);
+  assert.match(desktopCheck, /Decision refresh verified\./);
+  assert.match(desktopCheck, /Conversation refresh verified\./);
+  assert.match(desktopCheck, /Conversation browsing, filtering, and search verified\./);
   assert.match(desktopCheck, /window, project selection, and editor verified/);
   assert.equal(fs.readFileSync(desktopTheme, 'utf8'), 'Dark');
+});
+
+test('Windows decision lifecycle keeps the CLI and desktop views in sync', { timeout: 60000 }, t => {
+  const { fixture, alpha, run } = createFixture(t);
+  run(alpha, ['enroll']);
+  const id = randomUUID();
+  const file = path.join(fixture, 'decision.json');
+  const original = { decision: 'Use the original format', reason: 'Recorded in review', reference: '', author: 'Codex' };
+  const revised = {
+    ...original,
+    decision: 'Adopt Unicode encoding\n' + 'é'.repeat(310),
+    reason: 'Preserve the original characters'
+  };
+  const desktop = (action, input = {}, ok = true) =>
+    JSON.parse(run(alpha, ['ui-data', action], JSON.stringify(input), ok));
+
+  fs.writeFileSync(file, JSON.stringify(original));
+  run(alpha, ['save', file, '--id', id], 'no\n', false);
+  assert.deepEqual(desktop('recent'), []);
+  assert.equal(desktop('note', { id }), null);
+
+  run(alpha, ['save', file, '--id', id], 'yes\n');
+  assert.deepEqual(desktop('recent').map(row => [row.id, row.decision, row.author, row.rev]),
+    [[id, original.decision, original.author, 1]]);
+  const update = { id, rev: 1, note: revised };
+  const saved = desktop('save', update);
+  assert.equal(saved.rev, 2);
+  assert.deepEqual(desktop('save', update), saved);
+  const history = JSON.parse(run(alpha, ['history', id]));
+  assert.deepEqual(history.map(row => [row.rev, row.decision]), [[2, revised.decision], [1, original.decision]]);
+
+  const hits = desktop('search', { query: 'encoding' });
+  assert.deepEqual(hits.map(hit => [hit.id, hit.decision, hit.rev]), [[id, revised.decision.slice(0, 300), 2]]);
+  assert.deepEqual(desktop('note', { id }), saved);
+  assert.equal(desktop('recent')[0].decision, revised.decision);
+  assert.deepEqual(desktop('search', { query: 'format' }), []);
+
+  run(alpha, ['delete', id, '1'], 'yes\n', false);
+  run(alpha, ['delete', id, '2'], 'no\n', false);
+  assert.deepEqual(desktop('note', { id }), saved);
+  run(alpha, ['delete', id, '2'], 'yes\n');
+  run(alpha, ['save', file, '--id', id], 'yes\n', false);
+  assert.equal(desktop('note', { id }), null);
+  assert.deepEqual(desktop('recent'), []);
+  assert.deepEqual(desktop('search', { query: 'encoding' }), []);
 });

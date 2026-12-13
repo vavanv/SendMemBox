@@ -64,8 +64,8 @@ If the picker reports older project memories, select the exact original folder w
 
 Select the moon or sun icon beside **Choose project** to switch to Dark or Light mode. SendMemBox remembers your choice across projects and restarts. The Windows title bar and system dialogs follow your Windows settings.
 
-- **Decisions.** Browse recent notes, search by keyword, or choose **New decision**. Fill in the decision, reason, and author, then choose **Save decision** and confirm. Select a result to edit it. The editor checks that the revision is still current before saving. Reference and Author are side by side and fit without scrolling at the normal window sizes.
-- **Conversations.** Search transcripts previously imported through the CLI. Filter by source client and speaker, then select a hit to read the matching turn and the next few turns.
+- **Decisions.** Browse recent notes, search by keyword, or choose **New decision**. Fill in the decision, reason, and author, then choose **Save decision** and confirm. Select a result to edit it. The editor checks that the revision is still current before saving. **Refresh** reloads the list and keeps unsaved edits. Reference and Author are side by side and fit without scrolling at the normal window sizes.
+- **Conversations.** Opening a project shows its imported turns. The local date and time appears to the right of the client and speaker when the transcript includes it. Use **Load more** to browse the rest. The client and speaker dropdowns immediately filter the list. Enter keywords and choose **Search** or press Enter to search within those filters. Clear the keywords and search again to return to browsing. After importing turns, use **Refresh** to reload the current search and filters from the first page. Select a turn to read it and the next few turns.
 
 The window uses the same SQLite data as the CLI. A decision saved in the window is available to clients with a grant for that project. Use the CLI to import transcripts, grant or revoke client access, and manage backups.
 
@@ -149,7 +149,7 @@ $offset = 0 # Replace with the ordinal from the search result.
 
 Dialogue reads return up to four turns from the requested offset. For compaction, specify one comma-separated choice per returned turn. Use `full` to keep a turn, `line` to keep its first nonempty line, or `drop` to omit it. For a window of exactly three turns, run `& $mem compact-history $sessionId $offset 'full,line,drop'`. Review the draft before pasting it into another session.
 
-If the source changes or disappears, SendMemBox hides the stale snapshot. Reimport the same file to refresh it. Run `& $mem forget-transcript $sessionId` and confirm to remove the local snapshot and its bookmarks. The original client file and any existing backup are separate copies.
+As a session log grows, its verified imported turns stay visible. Reimport the file to add new turns. If the source disappears, is replaced, is truncated, or the imported turns change, SendMemBox hides the stale snapshot. Run `& $mem forget-transcript $sessionId` and confirm to remove the local snapshot and its bookmarks. The original client file and any existing backup are separate copies.
 
 ## Manage access, deletion, and backups
 

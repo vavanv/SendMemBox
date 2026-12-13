@@ -45,7 +45,7 @@ For optional Cline CLI setup, including DeepSeek authorization and project isola
 
 ## Find and bookmark past conversations
 
-From your enrolled root, run `SendMemBox import codex <transcript.jsonl>` or `SendMemBox import claude <transcript.jsonl>` with a local client JSONL file and confirm the preview. Import requires matching workspace metadata and saves human and assistant text from the selected snapshot. A likely credential causes the entire turn to be withheld. Source changes hide the old snapshot until you reimport it.
+From your enrolled root, run `SendMemBox import codex <transcript.jsonl>` or `SendMemBox import claude <transcript.jsonl>` with a local client JSONL file and confirm the preview. Import requires matching workspace metadata and saves human and assistant text from the selected snapshot. A likely credential causes the entire turn to be withheld. Verified turns stay visible as a log grows. Reimport to add new turns.
 
 Use `search-history "<keywords>"` to find results from either imported client. Use `--source`, `--speaker`, or `--session` to narrow the results, and `read-history <session-id> <turn-offset>` to see a short dialogue window. The two clients can also request this history through read-only MCP tools. Imported text is labeled as untrusted historical data.
 

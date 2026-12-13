@@ -330,20 +330,21 @@ function hasTranscripts(db) {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='transcript'").get());
 }
 
-// Track identity and the observed file version separately from the path.
-// Hide a stale snapshot after rotation, truncation, or other content changes.
+// Track the original file identity and the observed version separately from the path.
 function transcriptIdentity(stat) {
   return [stat.dev, stat.ino, stat.birthtimeNs, stat.mtimeNs, stat.size].join(':');
 }
 
 // Snapshot a selected log with a fixed allocation. Discard any trailing record
 // the client has not terminated yet. An invalid complete line aborts the import.
-function readTranscript(filename) {
+function readTranscript(filename, snapshotBytes) {
   const fd = fs.openSync(filename, 'r');
   try {
     // An 8 MiB cap bounds memory and parsing time for this synchronous CLI operation.
     const maxBytes = 8 * 1024 * 1024;
-    const size = fs.fstatSync(fd).size;
+    const actualBytes = fs.fstatSync(fd).size;
+    const size = snapshotBytes ?? actualBytes;
+    requireThat(size <= actualBytes, 'Transcript changed during import. Retry when it is stable.');
     requireThat(size <= maxBytes, 'Transcript exceeds the 8 MiB import limit.');
     const buffer = Buffer.alloc(size);
     let offset = 0;
@@ -400,7 +401,7 @@ function selectTurns(records, client, current) {
     // Test the entire turn before truncation so a credential cannot be split
     // across the excerpt boundary. Mask the whole turn to avoid partial disclosure.
     const clean = SECRET.test(text) || CONTROLS.test(text) ? '[turn withheld by the content filter]' : text.slice(0, 3000);
-    turns.push({ role: message.role, text: clean });
+    turns.push({ role: message.role, text: clean, timestamp: record.timestamp });
   }
   requireThat(bound && turns.length > 0, 'No supported turns with matching project metadata were found.');
   return turns;
@@ -448,12 +449,16 @@ function searchTerms(query) {
   return words.map(word => '"' + word + '"').join(' OR ');
 }
 
-// Search transcript snippets within this project only. Apply optional filters
-// before ranking and return eight bounded excerpts with speaker and session IDs.
-function searchTranscripts(db, query, { source = null, speaker = null, session = null } = {}) {
-  const match = searchTerms(query);
+function validateHistoryFilters(source, speaker) {
   requireThat(source === null || TRANSCRIPT_SOURCES.includes(source), 'Choose a supported transcript source.');
   requireThat(speaker === null || ['user', 'assistant'].includes(speaker), 'Choose user or assistant.');
+}
+
+// Search transcript snippets within this project only. Apply optional filters
+// before ranking and return eight bounded excerpts with speaker and session IDs.
+function searchTranscripts(db, query, { source = null, speaker = null, session = null } = {}, includeTimestamps = false) {
+  const match = searchTerms(query);
+  validateHistoryFilters(source, speaker);
   const sessionId = session === null ? null : canonicalId(session, 'session');
   if (!hasTranscripts(db)) {
     return [];
@@ -467,38 +472,107 @@ function searchTranscripts(db, query, { source = null, speaker = null, session =
       AND (? IS NULL OR turn.session=?)
     ORDER BY bm25(turn_index), turn.session, turn.ordinal
   `).iterate(match, source, source, speaker, speaker, sessionId, sessionId);
-  const sourceChecks = new Map();
   const matches = [];
-  // Count only current hits toward the limit. Check each source once per search
-  // so a stale snapshot with many matching turns cannot crowd out valid results.
-  for (const row of rows) {
-    if (!sourceChecks.has(row.session)) {
-      sourceChecks.set(row.session, sourceExists(db, row.session));
-    }
-    if (sourceChecks.get(row.session)) {
-      matches.push(row);
-      if (matches.length === 8) {
-        break;
-      }
+  for (const row of availableTurns(db, rows, includeTimestamps)) {
+    matches.push(row);
+    if (matches.length === 8) {
+      break;
     }
   }
   return matches;
 }
 
-// Hide imported content when its source no longer exists. Use forget-transcript
-// to erase the local snapshot explicitly, including its full-text entries.
+// Only count turns with a current source toward a page. Cache each file check
+// while traversing the rows so stale snapshots cannot crowd out available turns.
+function* availableTurns(db, rows, includeTimestamps) {
+  const snapshots = new Map();
+  for (const row of rows) {
+    if (!snapshots.has(row.session)) {
+      snapshots.set(row.session, availableSnapshot(db, row.session, includeTimestamps));
+    }
+    const snapshot = snapshots.get(row.session);
+    if (snapshot) {
+      if (includeTimestamps) {
+        row.timestamp = snapshot.timestamps[row.ordinal] ?? null;
+      }
+      yield row;
+    }
+  }
+}
+
+// Browse all imported turns in session and turn order, reading one page at a time.
+function browseTranscripts(db, { source = null, speaker = null, after = null }) {
+  validateHistoryFilters(source, speaker);
+  const session = after === null ? '' : canonicalId(after?.session, 'session');
+  const ordinal = after === null ? -1 : after?.ordinal;
+  requireThat(after === null || (Number.isSafeInteger(ordinal) && ordinal >= 0), 'Enter a nonnegative turn offset.');
+  const items = [];
+  if (!hasTranscripts(db)) {
+    return { items, next: null };
+  }
+  const rows = db.prepare(`
+    SELECT transcript.source, turn.session, turn.ordinal, turn.role, substr(turn.text,1,450) AS excerpt
+    FROM turn JOIN transcript ON transcript.id=turn.session
+    WHERE (turn.session, turn.ordinal) > (?, ?)
+      AND (? IS NULL OR transcript.source=?)
+      AND (? IS NULL OR turn.role=?)
+    ORDER BY turn.session, turn.ordinal
+  `).iterate(session, ordinal, source, source, speaker, speaker);
+  for (const row of availableTurns(db, rows, true)) {
+    if (items.length === 50) {
+      const last = items[items.length - 1];
+      return { items, next: { session: last.session, ordinal: last.ordinal } };
+    }
+    items.push(row);
+  }
+  return { items, next: null };
+}
+
+// A growing log can still contain the exact turns the user approved. Verify the
+// imported prefix for older and newer snapshots without indexing any new turns.
 function sourceExists(db, session) {
-  const source = db.prepare('SELECT file, identity FROM transcript WHERE id=?').get(session);
+  return availableSnapshot(db, session) !== null;
+}
+
+function availableSnapshot(db, session, includeTimestamps = false) {
+  const source = db.prepare('SELECT source, file, identity FROM transcript WHERE id=?').get(session);
   if (!source) {
-    return false;
+    return null;
   }
   try {
     localDirectory(path.dirname(source.file));
     const stat = fs.lstatSync(source.file, { bigint: true });
-    return stat.isFile() && transcriptIdentity(stat) === source.identity;
+    if (!stat.isFile()) {
+      return null;
+    }
+    const unchanged = transcriptIdentity(stat) === source.identity;
+    if (unchanged && !includeTimestamps) {
+      return {};
+    }
+    const [device, inode, birth, , size] = source.identity.split(':');
+    const snapshotBytes = Number(size);
+    if (!unchanged && (stat.dev.toString() !== device || stat.ino.toString() !== inode || stat.birthtimeNs.toString() !== birth ||
+        !Number.isSafeInteger(snapshotBytes) || snapshotBytes <= 0 || stat.size <= BigInt(snapshotBytes))) {
+      return null;
+    }
+    const turns = selectTurns(readTranscript(source.file, snapshotBytes), source.source, workspace());
+    const saved = db.prepare('SELECT role, text FROM turn WHERE session=? ORDER BY ordinal').all(session);
+    if (turns.length !== saved.length || !turns.every((turn, index) =>
+        turn.role === saved[index].role && turn.text === saved[index].text)) {
+      return null;
+    }
+    return { timestamps: includeTimestamps ? turns.map(turn => normalizeTimestamp(turn.timestamp)) : [] };
   } catch {
-    return false;
+    return null;
   }
+}
+
+function normalizeTimestamp(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
+    return null;
+  }
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
 // Return a short dialogue window. Four turns at 3,000 characters each bound the
@@ -1049,7 +1123,8 @@ function removeDesktopProject(home, id) {
 // Reuse the enrolled project selected as this subprocess's working directory.
 // The window confirms saves before dispatch. Revision checks still run inside SQLite.
 async function runDesktopData(action) {
-  const allowed = ['projects', 'remove-project', 'project', 'enroll', 'recent', 'search', 'note', 'save', 'search-history', 'read-history'];
+  const allowed = ['projects', 'remove-project', 'project', 'enroll', 'recent', 'search', 'note', 'save',
+    'browse-history', 'search-history', 'read-history'];
   requireThat(allowed.includes(action), 'Unknown desktop action.');
   const input = await desktopRequest();
   const home = privateHome();
@@ -1101,8 +1176,10 @@ async function runDesktopData(action) {
         const id = canonicalId(input.id, 'note');
         return save(db, id, input.rev, validateNote(input.note));
       }
+      case 'browse-history':
+        return browseTranscripts(db, input);
       case 'search-history':
-        return searchTranscripts(db, input.query, input);
+        return searchTranscripts(db, input.query, input, true);
       case 'read-history':
         return readTurns(db, input.session, input.from);
     }

@@ -280,7 +280,8 @@ $window = [Windows.Markup.XamlReader]::Parse(@'
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
           <DockPanel Margin="0,0,0,13" LastChildFill="True">
             <Button x:Name="NewNote" Content="New decision" DockPanel.Dock="Right"/>
-            <Button x:Name="SearchNotes" Content="Search" DockPanel.Dock="Right" Margin="8,0,14,0"/>
+            <Button x:Name="ReloadNotes" Content="Refresh" DockPanel.Dock="Right" Margin="8,0,14,0"/>
+            <Button x:Name="SearchNotes" Content="Search" DockPanel.Dock="Right" Margin="8,0,0,0"/>
             <TextBox x:Name="NoteQuery" Height="32" MaxLength="300" AutomationProperties.Name="Decision keywords"/>
           </DockPanel>
           <Grid Grid.Row="1">
@@ -330,6 +331,7 @@ $window = [Windows.Markup.XamlReader]::Parse(@'
         <Grid Margin="18">
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
           <DockPanel Margin="0,0,0,13" LastChildFill="True">
+            <Button x:Name="ReloadHistory" Content="Refresh" DockPanel.Dock="Right" Margin="8,0,0,0"/>
             <Button x:Name="SearchHistory" Content="Search" DockPanel.Dock="Right" Margin="8,0,0,0"/>
             <ComboBox x:Name="SpeakerFilter" DockPanel.Dock="Right" Width="120" Margin="8,0,0,0"
                       AutomationProperties.Name="Speaker filter" SelectedIndex="0">
@@ -346,15 +348,27 @@ $window = [Windows.Markup.XamlReader]::Parse(@'
               <ColumnDefinition Width="2*" MinWidth="220"/><ColumnDefinition Width="16"/><ColumnDefinition Width="3*" MinWidth="350"/>
             </Grid.ColumnDefinitions>
             <DockPanel>
-              <TextBlock DockPanel.Dock="Top" Text="Matching turns" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8"/>
-              <ListBox x:Name="HistoryList" AutomationProperties.Name="Conversation results"/>
+              <TextBlock DockPanel.Dock="Top" x:Name="HistoryListHeading" Text="Imported turns" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8"/>
+              <Button DockPanel.Dock="Bottom" x:Name="MoreHistory" Content="Load more" Visibility="Collapsed" Margin="0,8,0,0"/>
+              <ListBox x:Name="HistoryList" AutomationProperties.Name="Conversation results">
+                <ListBox.ItemTemplate>
+                  <DataTemplate>
+                    <StackPanel>
+                      <TextBlock Text="{Binding title}" TextWrapping="Wrap" MaxHeight="62" FontWeight="SemiBold"/>
+                      <DockPanel Margin="0,4,0,0" TextElement.Foreground="{DynamicResource Muted}" TextElement.FontSize="12">
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding timeLabel}" Margin="8,0,0,0"/>
+                        <TextBlock Text="{Binding subtitle}" ToolTip="{Binding subtitle}" TextTrimming="CharacterEllipsis"/>
+                      </DockPanel>
+                    </StackPanel>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
             </DockPanel>
             <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Center" Background="{DynamicResource Divider}"/>
             <DockPanel Grid.Column="2">
               <TextBlock x:Name="HistoryHeading" DockPanel.Dock="Top" Text="Imported dialogue" FontSize="16"
                          FontWeight="SemiBold" Margin="0,0,0,8"/>
               <TextBox x:Name="HistoryText" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
-                       Text="Search transcripts imported in this project and select a matching turn."
                        AutomationProperties.Name="Dialogue preview"/>
             </DockPanel>
           </Grid>
@@ -366,9 +380,10 @@ $window = [Windows.Markup.XamlReader]::Parse(@'
 '@)
 
 $controls = @{}
-foreach ($name in 'HeaderBar','ProjectName','ProjectPath','AddProject','ChooseProject','SwitchTheme','MoonIcon','SunIcon','StatusText','WorkspaceTabs','NewNote','SearchNotes',
+foreach ($name in 'HeaderBar','ProjectName','ProjectPath','AddProject','ChooseProject','SwitchTheme','MoonIcon','SunIcon','StatusText','WorkspaceTabs','NewNote','SearchNotes','ReloadNotes',
                   'NoteQuery','NoteHeading','NoteList','EditorHeading','EditorScroll','DecisionText','ReasonText','ReferenceText','AuthorText',
-                  'RevisionText','SaveNote','SearchHistory','SpeakerFilter','SourceFilter','HistoryQuery','HistoryList','HistoryHeading','HistoryText') {
+                  'RevisionText','SaveNote','SearchHistory','ReloadHistory','SpeakerFilter','SourceFilter','HistoryQuery','HistoryList',
+                  'HistoryListHeading','MoreHistory','HistoryHeading','HistoryText') {
     $controls[$name] = $window.FindName($name)
     if ($null -eq $controls[$name]) {
         throw "Missing window control $name."
@@ -383,6 +398,8 @@ $state = @{
     Baseline = ''
     SuppressSelection = $false
     SelectedItem = $null
+    HistorySearch = ''
+    HistoryNext = $null
     Theme = 'Light'
 }
 
@@ -614,7 +631,11 @@ function Open-Project {
     $controls.SpeakerFilter.SelectedIndex = 0
     $controls.NoteList.ItemsSource = @()
     $controls.HistoryList.ItemsSource = @()
-    $controls.HistoryText.Text = 'Search transcripts imported in this project and select a matching turn.'
+    $controls.HistoryListHeading.Text = 'Imported turns'
+    $controls.MoreHistory.Visibility = 'Collapsed'
+    $state.HistorySearch = ''
+    $state.HistoryNext = $null
+    $controls.HistoryText.Clear()
     $controls.HistoryHeading.Text = 'Imported dialogue'
     Set-Editor $null
     if ($project.enrolled) {
@@ -625,6 +646,7 @@ function Open-Project {
         $controls.ProjectPath.Text = $project.root
         $controls.ProjectPath.ToolTip = $project.root
         Refresh-Notes
+        Refresh-History
         if ($project.decisions -eq 1) {
             Set-Status ('Opened ' + $project.name + '. 1 decision in its memory.')
         } else {
@@ -761,32 +783,62 @@ function Show-ProjectPicker {
 
 # Search history within the selected project and apply the two visible filters.
 function Refresh-History {
-    $query = $controls.HistoryQuery.Text.Trim()
-    if (-not $query) {
-        Set-Status 'Enter conversation keywords to search.'
+    param([string]$Query = $state.HistorySearch, [switch]$Append)
+    if (-not $state.Root) {
         return
     }
-    $body = @{query = $query}
+    $body = @{}
     if ($controls.SourceFilter.SelectedIndex -gt 0) {
         $body.source = @('', 'codex', 'claude')[$controls.SourceFilter.SelectedIndex]
     }
     if ($controls.SpeakerFilter.SelectedIndex -gt 0) {
         $body.speaker = @('', 'user', 'assistant')[$controls.SpeakerFilter.SelectedIndex]
     }
-    $results = @(Invoke-Memory $state.Root 'search-history' $body)
-    $items = @()
+    $next = $null
+    if ($Query) {
+        $body.query = $Query
+        $results = @(Invoke-Memory $state.Root 'search-history' $body)
+    } else {
+        if ($Append) {
+            $body.after = $state.HistoryNext
+        }
+        $page = Invoke-Memory $state.Root 'browse-history' $body
+        $results = $page.items
+        $next = $page.next
+    }
+    if (-not $Append) {
+        $controls.HistoryList.ItemsSource = [System.Collections.ObjectModel.ObservableCollection[object]]::new()
+        $controls.HistoryHeading.Text = 'Imported dialogue'
+        $controls.HistoryText.Text = 'Select a turn to read the dialogue.'
+    }
     foreach ($result in $results) {
-        $items += [pscustomobject]@{
+        $timeLabel = ''
+        if ($result.timestamp) {
+            $timeLabel = ([datetime]$result.timestamp).ToLocalTime().ToString('yyyy-MM-dd HH:mm')
+        }
+        $controls.HistoryList.ItemsSource.Add([pscustomobject]@{
             session = $result.session
             ordinal = $result.ordinal
             title = $result.excerpt
             subtitle = $result.source + ' | ' + $result.role
-        }
+            timeLabel = $timeLabel
+        })
     }
-    $controls.HistoryList.ItemsSource = $items
-    $controls.HistoryHeading.Text = 'Imported dialogue'
-    $controls.HistoryText.Text = ''
-    Set-Status ($items.Count.ToString() + ' matching turns.')
+    $state.HistorySearch = $Query
+    $state.HistoryNext = $next
+    $controls.MoreHistory.Visibility = 'Collapsed'
+    if ($null -ne $next) {
+        $controls.MoreHistory.Visibility = 'Visible'
+    }
+    $controls.HistoryListHeading.Text = 'Imported turns'
+    if ($Query) {
+        $controls.HistoryListHeading.Text = 'Matching turns'
+    }
+    $count = $controls.HistoryList.Items.Count
+    if ($count -eq 0) {
+        $controls.HistoryText.Text = 'No imported turns match the current view.'
+    }
+    Set-Status ($count.ToString() + ' conversation turns shown.')
 }
 
 # Wire explicit button and keyboard actions. Errors appear in the status bar and
@@ -849,6 +901,17 @@ $controls.SearchNotes.Add_Click({
         Set-Status $_.Exception.Message
     }
 })
+$controls.ReloadNotes.Add_Click({
+    try {
+        Refresh-Notes
+        if ($state.Revision -gt 0 -and (Get-EditorNote | ConvertTo-Json -Compress) -ceq $state.Baseline) {
+            $note = Invoke-Memory $state.Root 'note' @{id = $state.NoteId}
+            Set-Editor $note
+        }
+    } catch {
+        Set-Status $_.Exception.Message
+    }
+})
 $controls.NoteQuery.Add_KeyDown({
     param($sender, $event)
     if ($event.Key -eq 'Enter') {
@@ -895,9 +958,35 @@ $controls.SaveNote.Add_Click({
 })
 $controls.SearchHistory.Add_Click({
     try {
+        Refresh-History -Query $controls.HistoryQuery.Text.Trim()
+    } catch {
+        Set-Status $_.Exception.Message
+    }
+})
+$controls.ReloadHistory.Add_Click({
+    try {
         Refresh-History
     } catch {
         Set-Status $_.Exception.Message
+    }
+})
+$refreshHistoryFilters = {
+    try {
+        Refresh-History
+    } catch {
+        $controls.MoreHistory.Visibility = 'Collapsed'
+        Set-Status $_.Exception.Message
+    }
+}
+$controls.SourceFilter.Add_SelectionChanged($refreshHistoryFilters)
+$controls.SpeakerFilter.Add_SelectionChanged($refreshHistoryFilters)
+$controls.MoreHistory.Add_Click({
+    if ($null -ne $state.HistoryNext) {
+        try {
+            Refresh-History -Append
+        } catch {
+            Set-Status $_.Exception.Message
+        }
     }
 })
 $controls.HistoryQuery.Add_KeyDown({
@@ -944,6 +1033,48 @@ if ($Check) {
         if ($state.Revision -lt 1 -or -not $controls.DecisionText.Text) {
             throw 'The selected decision did not load into the editor.'
         }
+        $savedText = $controls.DecisionText.Text
+        $controls.DecisionText.Text = 'Unsaved refresh check'
+        $controls.ReloadNotes.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if ($controls.DecisionText.Text -ne 'Unsaved refresh check' -or $controls.StatusText.Text -notlike '* decisions shown.') {
+            throw 'Refreshing decisions did not preserve the unsaved edit.'
+        }
+        $controls.DecisionText.Text = $savedText
+        Write-Output 'Decision refresh verified.'
+    }
+    if ($controls.HistoryList.Items.Count -gt 0) {
+        $controls.HistoryList.SelectedIndex = 0
+        if ($controls.HistoryHeading.Text -ne 'Imported dialogue | untrusted history') {
+            throw 'The selected conversation turn did not load.'
+        }
+        $controls.SpeakerFilter.SelectedIndex = 1
+        foreach ($item in $controls.HistoryList.Items) {
+            if ($item.subtitle -notlike '* | user') {
+                throw 'The speaker dropdown did not filter imported turns.'
+            }
+        }
+        $controls.HistoryQuery.Text = [Guid]::NewGuid().ToString('N')
+        $controls.SearchHistory.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        $controls.SourceFilter.SelectedIndex = 1
+        if ($controls.HistoryListHeading.Text -ne 'Matching turns' -or $controls.HistoryList.Items.Count -ne 0) {
+            throw 'Conversation search did not stay active when changing a filter.'
+        }
+        $controls.HistoryQuery.Clear()
+        $controls.ReloadHistory.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if ($controls.HistoryListHeading.Text -ne 'Matching turns' -or $controls.HistoryList.Items.Count -ne 0 -or
+            $controls.SourceFilter.SelectedIndex -ne 1 -or $controls.SpeakerFilter.SelectedIndex -ne 1 -or
+            $controls.StatusText.Text -ne '0 conversation turns shown.') {
+            throw 'Refreshing conversations did not preserve the applied search and filters.'
+        }
+        Write-Output 'Conversation refresh verified.'
+        $controls.SourceFilter.SelectedIndex = 0
+        $controls.SpeakerFilter.SelectedIndex = 0
+        $controls.HistoryQuery.Clear()
+        $controls.SearchHistory.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if ($controls.HistoryListHeading.Text -ne 'Imported turns' -or $controls.HistoryList.Items.Count -eq 0) {
+            throw 'Blank conversation search did not restore the imported turns.'
+        }
+        Write-Output 'Conversation browsing, filtering, and search verified.'
     }
     # Measure the client content directly. Reserve 32 units for Windows chrome
     # and check both the minimum supported layout and the startup layout.
