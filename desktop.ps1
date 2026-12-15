@@ -964,8 +964,28 @@ $controls.SearchHistory.Add_Click({
     }
 })
 $controls.ReloadHistory.Add_Click({
+    $importError = $null
+    try {
+        $preview = Invoke-Memory $state.Root 'preview-codex-imports'
+        if ($preview.candidates.Count -gt 0) {
+            $files = foreach ($candidate in $preview.candidates) {
+                $candidate.name + ' (' + $candidate.turns + ' turns)'
+            }
+            $message = "Import these Codex logs into the open project?`n`n" +
+                ($files -join "`n") + "`n`nRetrieved excerpts may reach the client provider."
+            if ([Windows.MessageBox]::Show($window, $message, 'Import Codex conversations',
+                'YesNo', 'Question', 'No') -eq 'Yes') {
+                [void](Invoke-Memory $state.Root 'import-codex-previews' @{candidates = @($preview.candidates)})
+            }
+        }
+    } catch {
+        $importError = $_.Exception.Message
+    }
     try {
         Refresh-History
+        if ($importError) {
+            Set-Status $importError
+        }
     } catch {
         Set-Status $_.Exception.Message
     }

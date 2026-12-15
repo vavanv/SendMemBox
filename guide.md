@@ -65,9 +65,11 @@ If the picker reports older project memories, select the exact original folder w
 Select the moon or sun icon beside **Choose project** to switch to Dark or Light mode. SendMemBox remembers your choice across projects and restarts. The Windows title bar and system dialogs follow your Windows settings.
 
 - **Decisions.** Browse recent notes, search by keyword, or choose **New decision**. Fill in the decision, reason, and author, then choose **Save decision** and confirm. Select a result to edit it. The editor checks that the revision is still current before saving. **Refresh** reloads the list and keeps unsaved edits. Reference and Author are side by side and fit without scrolling at the normal window sizes.
-- **Conversations.** Opening a project shows its imported turns. The local date and time appears to the right of the client and speaker when the transcript includes it. Use **Load more** to browse the rest. The client and speaker dropdowns immediately filter the list. Enter keywords and choose **Search** or press Enter to search within those filters. Clear the keywords and search again to return to browsing. After importing turns, use **Refresh** to reload the current search and filters from the first page. Select a turn to read it and the next few turns.
+- **Conversations.** Opening a project shows its imported turns newest first, with undated turns at the end. The local date and time appears to the right of the client and speaker when the transcript includes it. Use **Load more** to browse the rest. The client and speaker dropdowns immediately filter the list. Enter keywords and choose **Search** or press Enter to search within those filters. Clear the keywords and search again to return to browsing. After importing turns, use **Refresh** to reload the current search and filters from the first page. Select a turn to read it and the next few turns.
 
-The window uses the same SQLite data as the CLI. A decision saved in the window is available to clients with a grant for that project. Use the CLI to import transcripts, grant or revoke client access, and manage backups.
+In **Conversations**, **Refresh** looks for new or updated Codex logs for the open project and previews up to ten files. Confirm to import the previewed turns, or select **No** to reload the existing history. Messages appended after the preview can be imported on the next refresh.
+
+The window uses the same SQLite data as the CLI. A decision saved in the window is available to clients with a grant for that project. Use the CLI to select individual transcripts, import Claude Code logs, grant or revoke client access, and manage backups.
 
 ## Save a decision and hand it to the other client
 

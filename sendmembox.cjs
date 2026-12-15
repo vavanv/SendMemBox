@@ -410,34 +410,157 @@ function selectTurns(records, client, current) {
 // Import a user-selected snapshot after showing its scope and size. A reimport
 // replaces the same file's turns in one transaction, so old or truncated content
 // cannot survive a successful refresh. Raw JSONL is never copied into app storage.
-async function importTranscript(db, client, input, current) {
-  requireThat(TRANSCRIPT_SOURCES.includes(client), 'Choose codex or claude as the transcript source.');
+function transcriptFile(input) {
   const absolute = path.resolve(input);
   const file = path.join(localDirectory(path.dirname(absolute)), path.basename(absolute));
   const stat = fs.lstatSync(file, { bigint: true });
   requireThat(stat.isFile() && !stat.isSymbolicLink(), 'Select a regular JSONL file.');
-  const turns = selectTurns(readTranscript(file), client, current);
-  await confirm('Import this transcript snapshot? Retrieved excerpts may reach the client provider.', {
-    source: client, file, project: current.root, turns: turns.length
-  });
-  return transaction(db, () => {
-    requireThat(transcriptIdentity(fs.lstatSync(file, { bigint: true })) === transcriptIdentity(stat),
-      'Transcript changed during import. Review the latest snapshot and retry.');
-    db.exec(TRANSCRIPT_SCHEMA);
-    db.exec("INSERT INTO turn_index(turn_index, rank) VALUES('secure-delete', 1)");
+  return { file, stat };
+}
+
+function writeTranscripts(db, client, snapshots) {
+  db.exec(TRANSCRIPT_SCHEMA);
+  db.exec("INSERT INTO turn_index(turn_index, rank) VALUES('secure-delete', 1)");
+  const findSession = db.prepare('SELECT id FROM transcript WHERE source=? AND file=?');
+  const saveSession = db.prepare(`INSERT INTO transcript VALUES (?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET identity=excluded.identity`);
+  const clearIndex = db.prepare('DELETE FROM turn_index WHERE session=?');
+  const clearTurns = db.prepare('DELETE FROM turn WHERE session=?');
+  const insert = db.prepare('INSERT INTO turn VALUES (?, ?, ?, ?)');
+  const index = db.prepare('INSERT INTO turn_index VALUES (?, ?, ?)');
+  return snapshots.map(({ file, identity, turns }) => {
     const key = file.toLowerCase();
-    const session = db.prepare('SELECT id FROM transcript WHERE source=? AND file=?').get(client, key)?.id ?? randomUUID();
-    db.prepare(`INSERT INTO transcript VALUES (?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET identity=excluded.identity`).run(session, client, key, transcriptIdentity(stat));
-    db.prepare('DELETE FROM turn_index WHERE session=?').run(session);
-    db.prepare('DELETE FROM turn WHERE session=?').run(session);
-    const insert = db.prepare('INSERT INTO turn VALUES (?, ?, ?, ?)');
-    const index = db.prepare('INSERT INTO turn_index VALUES (?, ?, ?)');
+    const session = findSession.get(client, key)?.id ?? randomUUID();
+    saveSession.run(session, client, key, identity);
+    clearIndex.run(session);
+    clearTurns.run(session);
     for (const [ordinal, turn] of turns.entries()) {
       insert.run(session, ordinal, turn.role, turn.text);
       index.run(session, ordinal, turn.text);
     }
     return { session, source: client, turns: turns.length };
+  });
+}
+
+async function importTranscript(db, client, input, current) {
+  requireThat(TRANSCRIPT_SOURCES.includes(client), 'Choose codex or claude as the transcript source.');
+  const { file, stat } = transcriptFile(input);
+  const identity = transcriptIdentity(stat);
+  const turns = selectTurns(readTranscript(file, Number(stat.size)), client, current);
+  await confirm('Import this transcript snapshot? Retrieved excerpts may reach the client provider.', {
+    source: client, file, project: current.root, turns: turns.length
+  });
+  return transaction(db, () => {
+    requireThat(transcriptIdentity(fs.lstatSync(file, { bigint: true })) === identity,
+      'Transcript changed during import. Review the latest snapshot and retry.');
+    return writeTranscripts(db, client, [{ file, identity, turns }])[0];
+  });
+}
+
+const DESKTOP_IMPORT_LIMIT = 10;
+
+function codexSessionFiles() {
+  const sessions = path.join(process.env.CODEX_HOME || path.join(process.env.USERPROFILE, '.codex'), 'sessions');
+  try {
+    return fs.readdirSync(localDirectory(sessions), { recursive: true, withFileTypes: true })
+      .filter(entry => entry.isFile() && /^rollout-.*\.jsonl$/i.test(entry.name))
+      .sort((left, right) => right.name.localeCompare(left.name))
+      .map(entry => path.join(entry.parentPath, entry.name));
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      return [];
+    }
+    throw error;
+  }
+}
+
+// Check the session header before parsing the full log from another workspace.
+function hasCodexProject(file, root) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buffer = Buffer.alloc(64 * 1024);
+    const bytes = fs.readSync(fd, buffer);
+    const end = buffer.subarray(0, bytes).indexOf(10);
+    if (end === -1) {
+      return false;
+    }
+    const record = JSON.parse(buffer.toString('utf8', 0, end));
+    const cwd = record.payload?.cwd;
+    return record.type === 'session_meta' && typeof cwd === 'string' && path.isAbsolute(cwd) &&
+      path.resolve(cwd).toLowerCase() === root.toLowerCase();
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function previewCodexImports(db, current) {
+  const imported = hasTranscripts(db) ? db.prepare(`
+    SELECT transcript.id, file, identity, count(turn.ordinal) AS turns
+    FROM transcript LEFT JOIN turn ON transcript.id=turn.session
+    WHERE source='codex' GROUP BY transcript.id
+  `).all() : [];
+  const byFile = new Map(imported.map(row => [row.file, row]));
+  const files = new Map(codexSessionFiles().map(file => [file.toLowerCase(), file]));
+  for (const { file } of imported) {
+    if (!files.has(file)) {
+      files.set(file, file);
+    }
+  }
+  const candidates = [];
+  for (const [key, candidate] of files) {
+    try {
+      const { file, stat } = transcriptFile(candidate);
+      const identity = transcriptIdentity(stat);
+      const saved = byFile.get(key);
+      if (saved?.identity === identity || (!saved && !hasCodexProject(file, current.root))) {
+        continue;
+      }
+      const turns = selectTurns(readTranscript(file, Number(stat.size)), 'codex', current);
+      if (saved?.turns === turns.length && sourceExists(db, saved.id)) {
+        continue;
+      }
+      candidates.push({ file, name: path.basename(file), identity, previousIdentity: saved?.identity ?? null, turns: turns.length,
+        digest: createHash('sha256').update(json(turns)).digest('hex') });
+      if (candidates.length === DESKTOP_IMPORT_LIMIT) {
+        break;
+      }
+    } catch (error) {
+      // A missing, unfinished, oversized or unreadable log should not block other logs.
+      if (!(error instanceof UserError || error instanceof SyntaxError || ['ENOENT', 'EACCES', 'EPERM', 'EBUSY'].includes(error.code))) {
+        throw error;
+      }
+    }
+  }
+  return { candidates };
+}
+
+function importCodexPreviews(db, candidates, current) {
+  requireThat(Array.isArray(candidates) && candidates.length > 0 && candidates.length <= DESKTOP_IMPORT_LIMIT,
+    'Refresh the import preview and select the logs to import.');
+  return transaction(db, () => {
+    const snapshots = candidates.map(candidate => {
+      const { file, stat } = transcriptFile(candidate.file);
+      const { identity, digest } = candidate;
+      requireThat(typeof identity === 'string' && /^-?\d+:-?\d+:-?\d+:-?\d+:\d+$/.test(identity),
+        'Invalid transcript preview.');
+      const [device, inode, birth, , size] = identity.split(':');
+      const bytes = Number(size);
+      const sameFile = stat.dev.toString() === device && stat.ino.toString() === inode && stat.birthtimeNs.toString() === birth;
+      requireThat(Number.isSafeInteger(bytes) && bytes > 0 &&
+        (transcriptIdentity(stat) === identity || (sameFile && stat.size > BigInt(bytes))),
+      'Transcript changed after the preview. Click Refresh to review it again.');
+      const turns = selectTurns(readTranscript(file, bytes), 'codex', current);
+      requireThat(createHash('sha256').update(json(turns)).digest('hex') === digest,
+        'Transcript changed after the preview. Click Refresh to review it again.');
+      return { file, identity, previousIdentity: candidate.previousIdentity, turns };
+    });
+    // A newer import can finish while the preview is open. Keep that import.
+    const saved = hasTranscripts(db) ? db.prepare('SELECT identity FROM transcript WHERE source=? AND file=?') : null;
+    const pending = snapshots.filter(({ file, previousIdentity }) => {
+      const previous = saved?.get('codex', file.toLowerCase())?.identity ?? null;
+      return previous === previousIdentity;
+    });
+    return { imported: pending.length ? writeTranscripts(db, 'codex', pending).length : 0 };
   });
 }
 
@@ -500,30 +623,40 @@ function* availableTurns(db, rows, includeTimestamps) {
   }
 }
 
-// Browse all imported turns in session and turn order, reading one page at a time.
+function compareHistoryTurns(left, right) {
+  const leftTime = left.timestamp === null ? -Infinity : Date.parse(left.timestamp);
+  const rightTime = right.timestamp === null ? -Infinity : Date.parse(right.timestamp);
+  return rightTime - leftTime || left.session.localeCompare(right.session) || right.ordinal - left.ordinal;
+}
+
+// Browse verified turns by newest timestamp, with undated turns last.
 function browseTranscripts(db, { source = null, speaker = null, after = null }) {
   validateHistoryFilters(source, speaker);
-  const session = after === null ? '' : canonicalId(after?.session, 'session');
-  const ordinal = after === null ? -1 : after?.ordinal;
-  requireThat(after === null || (Number.isSafeInteger(ordinal) && ordinal >= 0), 'Enter a nonnegative turn offset.');
-  const items = [];
+  let cursor = null;
+  if (after !== null) {
+    const session = canonicalId(after.session, 'session');
+    const { ordinal, timestamp } = after;
+    requireThat(Number.isSafeInteger(ordinal) && ordinal >= 0, 'Enter a nonnegative turn offset.');
+    requireThat(timestamp === null || (typeof timestamp === 'string' && Number.isFinite(Date.parse(timestamp))),
+      'Enter a valid conversation timestamp.');
+    cursor = { session, ordinal, timestamp };
+  }
   if (!hasTranscripts(db)) {
-    return { items, next: null };
+    return { items: [], next: null };
   }
   const rows = db.prepare(`
     SELECT transcript.source, turn.session, turn.ordinal, turn.role, substr(turn.text,1,450) AS excerpt
     FROM turn JOIN transcript ON transcript.id=turn.session
-    WHERE (turn.session, turn.ordinal) > (?, ?)
-      AND (? IS NULL OR transcript.source=?)
+    WHERE (? IS NULL OR transcript.source=?)
       AND (? IS NULL OR turn.role=?)
-    ORDER BY turn.session, turn.ordinal
-  `).iterate(session, ordinal, source, source, speaker, speaker);
-  for (const row of availableTurns(db, rows, true)) {
-    if (items.length === 50) {
-      const last = items[items.length - 1];
-      return { items, next: { session: last.session, ordinal: last.ordinal } };
-    }
-    items.push(row);
+  `).iterate(source, source, speaker, speaker);
+  const page = Array.from(availableTurns(db, rows, true))
+    .filter(row => cursor === null || compareHistoryTurns(row, cursor) > 0)
+    .sort(compareHistoryTurns);
+  const items = page.slice(0, 50);
+  if (page.length > items.length) {
+    const { session, ordinal, timestamp } = items.at(-1);
+    return { items, next: { session, ordinal, timestamp } };
   }
   return { items, next: null };
 }
@@ -1124,7 +1257,7 @@ function removeDesktopProject(home, id) {
 // The window confirms saves before dispatch. Revision checks still run inside SQLite.
 async function runDesktopData(action) {
   const allowed = ['projects', 'remove-project', 'project', 'enroll', 'recent', 'search', 'note', 'save',
-    'browse-history', 'search-history', 'read-history'];
+    'browse-history', 'search-history', 'read-history', 'preview-codex-imports', 'import-codex-previews'];
   requireThat(allowed.includes(action), 'Unknown desktop action.');
   const input = await desktopRequest();
   const home = privateHome();
@@ -1140,7 +1273,7 @@ async function runDesktopData(action) {
     return { root: current.root, enrolled: false };
   }
   requireThat(action === 'enroll' || fs.existsSync(file), 'Enroll this project before opening memory.');
-  const db = database(file, !['project', 'enroll', 'save'].includes(action));
+  const db = database(file, !['project', 'enroll', 'save', 'import-codex-previews'].includes(action));
   try {
     if (action === 'enroll') {
       enroll(db, current);
@@ -1182,6 +1315,10 @@ async function runDesktopData(action) {
         return searchTranscripts(db, input.query, input, true);
       case 'read-history':
         return readTurns(db, input.session, input.from);
+      case 'preview-codex-imports':
+        return previewCodexImports(db, current);
+      case 'import-codex-previews':
+        return importCodexPreviews(db, input.candidates, current);
     }
   } finally {
     db.close();

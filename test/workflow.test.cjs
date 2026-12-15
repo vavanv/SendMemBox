@@ -20,7 +20,7 @@ function createFixture(t) {
   const beta = path.join(fixture, 'project two');
   fs.mkdirSync(alpha);
   fs.mkdirSync(beta);
-  const env = { ...process.env, SENDMEMBOX_HOME: home };
+  const env = { ...process.env, SENDMEMBOX_HOME: home, CODEX_HOME: path.join(fixture, 'codex') };
   const exe = process.env.SENDMEMBOX_TEST_EXE || process.execPath;
   const prefix = process.env.SENDMEMBOX_TEST_EXE ? [] : [path.resolve('sendmembox.cjs')];
   // Invoke the public CLI in the requested project and supply confirmation via
@@ -152,8 +152,8 @@ test('Windows CLI and live MCP handoff, revocation, isolation and recovery', { t
   const browseHistory = (cwd, filters = {}) =>
     JSON.parse(run(cwd, ['ui-data', 'browse-history'], JSON.stringify(filters)));
   const allTurns = browseHistory(alpha);
-  assert.deepEqual(allTurns.items.map(turn => [turn.source, turn.role, turn.timestamp]).sort(),
-    [['claude', 'assistant', claudeTimestamp], ['claude', 'user', null], ['codex', 'user', codexTimestamp]]);
+  assert.deepEqual(allTurns.items.map(turn => [turn.source, turn.role, turn.timestamp]),
+    [['claude', 'assistant', claudeTimestamp], ['codex', 'user', codexTimestamp], ['claude', 'user', null]]);
   assert.equal(allTurns.next, null);
   assert.deepEqual(browseHistory(alpha, { source: 'claude', speaker: 'user' }).items.map(turn => turn.excerpt),
     ['[turn withheld by the content filter]']);
@@ -201,16 +201,17 @@ test('Windows CLI and live MCP handoff, revocation, isolation and recovery', { t
   // A deleted source can have more high-ranking matches than the result limit.
   // Its stale matches must not displace a lower-ranked result from a live source.
   const staleLog = path.join(fixture, 'stale.jsonl');
-  writeLog(staleLog, Array.from({ length: 53 }, () => ({
-    type: 'user', cwd: alpha, message: { role: 'user', content: 'icefield icefield icefield' }
+  writeLog(staleLog, Array.from({ length: 53 }, (_, index) => ({
+    type: 'user', cwd: alpha, timestamp: index < 51 ? claudeTimestamp : undefined,
+    message: { role: 'user', content: 'icefield icefield icefield' }
   })));
   run(alpha, ['import', 'claude', staleLog], 'yes\n');
   assert.equal(JSON.parse(run(alpha, ['search-history', 'icefield']))[0].source, 'claude');
   const firstPage = browseHistory(alpha, { source: 'claude' });
-  assert.deepEqual(firstPage.items.map(turn => turn.ordinal), Array.from({ length: 50 }, (_, index) => index));
-  assert.deepEqual(firstPage.next, { session: firstPage.items[0].session, ordinal: 49 });
+  assert.deepEqual(firstPage.items.map(turn => turn.ordinal), Array.from({ length: 50 }, (_, index) => 50 - index));
+  assert.deepEqual(firstPage.next, { session: firstPage.items[0].session, ordinal: 1, timestamp: claudeTimestamp });
   const secondPage = browseHistory(alpha, { source: 'claude', after: firstPage.next });
-  assert.deepEqual(secondPage.items.map(turn => turn.ordinal), [50, 51, 52]);
+  assert.deepEqual(secondPage.items.map(turn => turn.ordinal), [0, 52, 51]);
   assert.equal(secondPage.next, null);
   fs.unlinkSync(staleLog);
   assert.deepEqual(browseHistory(alpha).items.map(turn => turn.source), ['codex']);
@@ -324,6 +325,7 @@ test('Windows CLI and live MCP handoff, revocation, isolation and recovery', { t
   assert.equal(readProjects().unlinked, 0);
 
   // The window must honor a saved theme and its smoke check must leave that preference intact.
+  run(alpha, ['import', 'codex', codexLog], 'yes\n');
   const desktopTheme = path.join(home, 'desktop-theme.txt');
   fs.writeFileSync(desktopTheme, 'Dark', { flag: 'wx' });
   const desktopCheck = run(alpha, ['ui', '--check'], '', true, 30000);
@@ -335,6 +337,46 @@ test('Windows CLI and live MCP handoff, revocation, isolation and recovery', { t
   assert.match(desktopCheck, /Conversation browsing, filtering, and search verified\./);
   assert.match(desktopCheck, /window, project selection, and editor verified/);
   assert.equal(fs.readFileSync(desktopTheme, 'utf8'), 'Dark');
+});
+
+test('desktop refresh previews and imports new and growing Codex logs for the open project', { timeout: 45000 }, t => {
+  const { alpha, beta, env, run } = createFixture(t);
+  const sessions = path.join(env.CODEX_HOME, 'sessions', '2026', '12', '14');
+  fs.mkdirSync(sessions, { recursive: true });
+  const log = path.join(sessions, 'rollout-current.jsonl');
+  const otherLog = path.join(sessions, 'rollout-other-project.jsonl');
+  const record = value => JSON.stringify(value) + '\n';
+  const header = cwd => record({ type: 'session_meta', payload: { cwd } });
+  const turn = (text, timestamp) => record({ type: 'response_item', timestamp,
+    payload: { type: 'message', role: 'user', content: text } });
+  const first = turn('First live message', '2026-12-14T21:00:00Z');
+  const second = turn('Second live message', '2026-12-14T21:01:00Z');
+  fs.writeFileSync(log, header(alpha) + first);
+  fs.writeFileSync(otherLog, header(beta) + first);
+  run(alpha, ['enroll']);
+  const desktop = (action, input = {}, ok = true) =>
+    JSON.parse(run(alpha, ['ui-data', action], JSON.stringify(input), ok) || 'null');
+  const preview = desktop('preview-codex-imports');
+  assert.deepEqual(preview.candidates.map(({ file, turns }) => [file, turns]), [[log, 1]]);
+  assert.deepEqual(desktop('browse-history').items, []);
+
+  fs.appendFileSync(log, second);
+  assert.deepEqual(desktop('import-codex-previews', preview), { imported: 1 });
+  const firstPage = desktop('browse-history');
+  assert.deepEqual(firstPage.items.map(({ excerpt }) => excerpt), ['First live message']);
+
+  const update = desktop('preview-codex-imports');
+  assert.equal(update.candidates[0].turns, 2);
+  fs.writeFileSync(log, header(alpha) + first + second.replace('Second', 'Edited'));
+  assert.equal(desktop('import-codex-previews', update, false), null);
+  assert.deepEqual(desktop('import-codex-previews', desktop('preview-codex-imports')), { imported: 1 });
+  const updatedPage = desktop('browse-history');
+  assert.deepEqual(updatedPage.items.map(({ excerpt }) => excerpt), ['Edited live message', 'First live message']);
+  assert.ok(updatedPage.items.every(({ session }) => session === firstPage.items[0].session));
+  assert.deepEqual(desktop('preview-codex-imports'), { candidates: [] });
+
+  fs.appendFileSync(log, record({ type: 'event_msg', payload: { type: 'task_complete' } }));
+  assert.deepEqual(desktop('preview-codex-imports'), { candidates: [] });
 });
 
 test('Windows decision lifecycle keeps the CLI and desktop views in sync', { timeout: 60000 }, t => {
